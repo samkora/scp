@@ -3,6 +3,7 @@ package dbfactory_test
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/free5gc/scp/internal/db"
 	"github.com/free5gc/scp/internal/db/dbfactory"
 	"github.com/free5gc/scp/pkg/factory"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -23,10 +25,11 @@ type fixture struct {
 	ctx     context.Context
 	store   db.ScpDbOperation
 	mongo   *mongo.Database
+	pg      *pgx.Conn
 	interop bool
 }
 
-func openFixture(t *testing.T, indexes bool) fixture {
+func openFixture(t *testing.T, backend string, indexes bool) fixture {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	namespace := os.Getenv("FREE5GC_DB_TEST_NAMESPACE")
@@ -38,20 +41,50 @@ func openFixture(t *testing.T, indexes bool) fixture {
 	if indexes {
 		namespace += "_idx"
 	}
-	cfg := &factory.DbConfig{Type: "mongodb", EnsureIndexes: indexes}
+	cfg := &factory.DbConfig{Type: backend, EnsureIndexes: indexes}
 	f := fixture{ctx: ctx, interop: interop}
-	uri := os.Getenv("FREE5GC_TEST_MONGODB_URL")
-	if uri == "" {
-		t.Skip("set FREE5GC_TEST_MONGODB_URL to run MongoDB contracts")
+	switch backend {
+	case "mongodb":
+		uri := os.Getenv("FREE5GC_TEST_MONGODB_URL")
+		if uri == "" {
+			t.Skip("set FREE5GC_TEST_MONGODB_URL to run MongoDB contracts")
+		}
+		client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, client.Disconnect(ctx)) })
+		f.mongo = client.Database(namespace)
+		if !interop {
+			t.Cleanup(func() { require.NoError(t, f.mongo.Drop(ctx)) })
+		}
+		cfg.Mongodb = &factory.MongoDB{Name: namespace, Url: uri}
+	case "postgresql":
+		uri := os.Getenv("FREE5GC_TEST_POSTGRESQL_URL")
+		if uri == "" {
+			t.Skip("set FREE5GC_TEST_POSTGRESQL_URL to run PostgreSQL contracts")
+		}
+		parsed, err := url.Parse(uri)
+		require.NoError(t, err)
+		params := parsed.Query()
+		require.Empty(t, params.Get("search_path"), "contract suite manages its own search path")
+		conn, err := pgx.Connect(ctx, uri)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close(ctx)) })
+		_, err = conn.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+namespace)
+		require.NoError(t, err)
+		if !interop {
+			t.Cleanup(func() {
+				_, err := conn.Exec(ctx, "DROP SCHEMA "+namespace+" CASCADE")
+				require.NoError(t, err)
+			})
+		}
+		_, err = conn.Exec(ctx, "SET search_path TO "+namespace)
+		require.NoError(t, err)
+		f.pg = conn
+		params.Set("search_path", namespace)
+		parsed.RawQuery = params.Encode()
+		cfg.Postgresql = &factory.PostgresqlConfig{URL: parsed.String()}
 	}
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(uri))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(ctx)) })
-	f.mongo = client.Database(namespace)
-	if !interop {
-		t.Cleanup(func() { require.NoError(t, f.mongo.Drop(ctx)) })
-	}
-	cfg.Mongodb = &factory.MongoDB{Name: namespace, Url: uri}
+	var err error
 	f.store, err = dbfactory.Open(ctx, cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, f.store.Close(ctx)) })
@@ -62,11 +95,13 @@ func TestStoreContract(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires live databases")
 	}
-	for _, indexes := range []bool{false, true} {
-		t.Run(fmt.Sprintf("mongodb/indexes=%t", indexes), func(t *testing.T) {
-			f := openFixture(t, indexes)
-			checkContract(t, f)
-		})
+	for _, backend := range []string{"mongodb", "postgresql"} {
+		for _, indexes := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/indexes=%t", backend, indexes), func(t *testing.T) {
+				f := openFixture(t, backend, indexes)
+				checkContract(t, f)
+			})
+		}
 	}
 }
 
@@ -95,11 +130,16 @@ func checkContract(t *testing.T, f fixture) {
 	latest.UdrRestartInd = new(false)
 	require.NoError(t, store.PutAuthenticationStatus(ctx, ueID, &latest))
 	var doc map[string]any
-	status := f.mongo.Collection("subscriptionData.authenticationData.authenticationStatus")
-	count, err := status.CountDocuments(ctx, bson.M{"ueId": ueID})
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
-	require.NoError(t, status.FindOne(ctx, bson.M{"ueId": ueID}).Decode(&doc))
+	if f.mongo != nil {
+		status := f.mongo.Collection("subscriptionData.authenticationData.authenticationStatus")
+		count, err := status.CountDocuments(ctx, bson.M{"ueId": ueID})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), count)
+		require.NoError(t, status.FindOne(ctx, bson.M{"ueId": ueID}).Decode(&doc))
+	} else {
+		const query = "SELECT doc FROM subscription_authentication_status WHERE ue_id=$1"
+		require.NoError(t, f.pg.QueryRow(ctx, query, ueID).Scan(&doc))
+	}
 	require.Equal(t, ueID, doc["ueId"])
 	require.Equal(t, false, doc["success"])
 	require.Equal(t, false, doc["authRemovalInd"])
